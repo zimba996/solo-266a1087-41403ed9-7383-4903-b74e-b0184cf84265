@@ -16,11 +16,26 @@
         <p class="brand-sub">闪存读回档 × 参数补丁 · Intel HEX（仅 00 / 01 / 04 记录）· 全程离线</p>
       </div>
     </div>
-    <span class="offline-badge">● 本地 Flask 服务</span>
+    <nav class="topnav">
+      <a class="topnav-link topnav-link-accent" href="/recovery">📚 读回档恢复入口 →</a>
+      <span class="offline-badge">● 本地 Flask 服务</span>
+    </nav>
   </div>
 </header>
 
 <main class="container">
+
+  <section class="entry-banner" aria-label="读回档恢复入口">
+    <div class="entry-text">
+      <h2>📚 两次读回的闪存档都不完整？先做「读回档恢复」</h2>
+      <p>
+        上传同一台记录仪、同一刷写状态下导出的两份 Intel HEX，容错合并两份证据；
+        上传一次即可反复选择页范围，自动判定<strong>哪些 256 B 页可以留作备份、哪些页必须重读</strong>，
+        并为每个待补读页标出第一个缺失或冲突的绝对地址，可下载只含齐全无冲突页的恢复 HEX。
+      </p>
+    </div>
+    <a class="btn btn-primary btn-large entry-cta" href="/recovery">进入读回档恢复 →</a>
+  </section>
 
   <section class="flow" aria-label="处理流程">
     <ol class="flow-steps">
@@ -262,6 +277,7 @@
           <li>Docker：<code>docker compose up --build</code> → http://localhost:8000</li>
           <li>本地：<code>pip install -r requirements.txt &amp;&amp; python -m app.server</code></li>
           <li>自动化接口：<code>POST /api/analyze</code>（multipart 字段 <code>readback</code> / <code>patch</code>）。</li>
+          <li>两份不完整读回的合并备份 / 补读判定：<a href="/recovery"><strong>读回档恢复入口 <code>/recovery</code></strong></a>（容错解析、页范围反复检查）。</li>
         </ul>
       </div>
     </div>

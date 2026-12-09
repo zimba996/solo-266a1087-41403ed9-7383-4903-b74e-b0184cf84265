@@ -20,6 +20,7 @@ from app.server import app  # noqa: E402
 
 SAMPLES = ROOT / "samples"
 TOKEN_RE = re.compile(rb"/download/([0-9a-f]{32})")
+RECOVERY_SID_RE = re.compile(rb"/recovery/s/([0-9a-f]{32})")
 
 checks: list[tuple[str, bool, str]] = []
 
@@ -228,6 +229,172 @@ def main() -> int:
     r = client.get("/samples/cross64_patch.hex")
     check("GET /samples/cross64_patch.hex 原样返回",
           r.status_code == 200 and r.data == pt_raw)
+
+    # ==================================================================
+    print()
+    print("=" * 72)
+    print("三、读回档恢复（容错解析 / 双档合并 / 会话反复选范围 / 下载闭环）")
+    print("=" * 72)
+
+    from app.recovery import RangeError, analyze_range, parse_recovery_bytes, resolve_range
+
+    ra_raw = (SAMPLES / "recovery_a_readback.hex").read_bytes()
+    rb_raw = (SAMPLES / "recovery_b_readback.hex").read_bytes()
+    fa = parse_recovery_bytes(ra_raw, "recovery_a_readback.hex")
+    fb = parse_recovery_bytes(rb_raw, "recovery_b_readback.hex")
+
+    check("recovery A 采纳 1504 字节/47 记录；损坏04盲区第28行→有效04第33行",
+          fa.usable_data_bytes == 1504 and len(fa.adopted_records) == 47
+          and [(g.start_line, g.end_line) for g in fa.basis_gaps] == [(28, 33)],
+          f"bytes={fa.usable_data_bytes} gaps={[(g.start_line, g.end_line) for g in fa.basis_gaps]}")
+    check("recovery B 采纳 1536 字节/48 记录；不明类型02盲区第47行→有效04第52行",
+          fb.usable_data_bytes == 1536 and len(fb.adopted_records) == 48
+          and [(g.start_line, g.end_line) for g in fb.basis_gaps] == [(47, 52)],
+          f"bytes={fb.usable_data_bytes} gaps={[(g.start_line, g.end_line) for g in fb.basis_gaps]}")
+
+    low = analyze_range([fa, fb], 0x0000, 0x0500)
+    check("recovery 低簇可备份页恰为 0x0000/0x0200/0x0300/0x0400",
+          low.backup_pages == [0x0000, 0x0200, 0x0300, 0x0400],
+          str([hex(x) for x in low.backup_pages]))
+    low_by_page = {p.page_start: p for p in low.pages}
+    check("recovery 0x0100 首个问题=冲突地址 0x0110（A=F7/B=00）",
+          low_by_page[0x0100].first_problem_address == 0x0110
+          and low_by_page[0x0100].first_problem_kind == "conflict")
+    check("recovery 0x0500 首个问题=缺失地址 0x0540",
+          low_by_page[0x0500].first_problem_address == 0x0540
+          and low_by_page[0x0500].first_problem_kind == "missing")
+    high = analyze_range([fa, fb], 0x10000, 0x10100)
+    high_by_page = {p.page_start: p for p in high.pages}
+    check("recovery 高簇 0x10000 可备份；0x10100 冲突首址 0x10190（跨64KiB绝对地址）",
+          high.backup_pages == [0x10000]
+          and high_by_page[0x10100].first_problem_address == 0x10190
+          and high_by_page[0x10100].first_problem_kind == "conflict")
+    full = analyze_range([fa, fb], 0x0000, 0x10100)
+    check("recovery 全跨度 5 备份页=1280 字节镜像，HEX 3068 字节且回读核对通过",
+          full.backup_pages == [0x0000, 0x0200, 0x0300, 0x0400, 0x10000]
+          and len(full.backup_map) == 1280 and full.hex_size == 3068
+          and full.verify["ok"] and full.verify["checked_bytes"] == 1280,
+          f"backup={[hex(x) for x in full.backup_pages]} hex_size={full.hex_size}")
+    rec_pkg = parse_hex_bytes(full.hex_bytes, "recovery_dl.hex")
+    check("recovery 生成 HEX 重新解析合法且数据与合并镜像逐地址一致",
+          rec_pkg.ok and rec_pkg.data == full.backup_map and len(rec_pkg.data) == 1280)
+    range_rejected = False
+    try:
+        resolve_range("0x0200", "0x0100")
+    except RangeError:
+        range_rejected = True
+    check("recovery 非法页范围（起始晚于结束）抛出 RangeError", range_rejected)
+
+    # HTTP：入口页面
+    r = client.get("/recovery")
+    check("GET /recovery 200 且含 readback_a/readback_b 上传表单",
+          r.status_code == 200
+          and 'name="readback_a"' in r.get_data(as_text=True)
+          and 'name="readback_b"' in r.get_data(as_text=True))
+    home_html = client.get("/").get_data(as_text=True)
+    check("GET / 主页含读回档恢复入口链接 /recovery",
+          "/recovery" in home_html and "读回档恢复入口" in home_html)
+
+    # HTTP：上传建会话 -> 同会话反复切范围
+    r = client.post(
+        "/recovery/upload",
+        data={"readback_a": (io.BytesIO(ra_raw), "recovery_a_readback.hex"),
+              "readback_b": (io.BytesIO(rb_raw), "recovery_b_readback.hex")},
+        content_type="multipart/form-data",
+    )
+    html = r.get_data(as_text=True)
+    m = RECOVERY_SID_RE.search(r.data)
+    check("POST /recovery/upload 200 建立会话并显示低簇判定与首问题地址",
+          r.status_code == 200 and m is not None
+          and "恢复会话已建立" in html and "0x0110" in html and "0x0540" in html,
+          f"status={r.status_code} sid={'yes' if m else 'no'}")
+    sid = m.group(1).decode() if m else ""
+    r = client.get(f"/recovery/s/{sid}?start=0x10000&end=0x10100")
+    h_high = r.get_data(as_text=True)
+    check("同一会话切换高簇范围无需重传，页面标出 0x10190",
+          r.status_code == 200 and "恢复会话已建立" in h_high and "0x10190" in h_high)
+    r = client.get(f"/recovery/s/{sid}?start=0x0000&end=0x10100")
+    h_full = r.get_data(as_text=True)
+    check("全跨度工作台含全部设计页地址与补读清单",
+          r.status_code == 200 and all(n in h_full for n in
+          ["0x0000", "0x0200", "0x0300", "0x0400", "0x10000", "0x0110", "0x0540", "0x10190"]))
+    r = client.get(f"/recovery/s/{sid}?start=0x2000&end=0x1000")
+    check("非法范围 GET 返回 400 错误面板", r.status_code == 400 and "晚于" in r.get_data(as_text=True))
+
+    # HTTP：下载闭环
+    r = client.get(f"/recovery/download/{sid}?start=0x0000&end=0x10100")
+    check("GET /recovery/download 全跨度 200 / 3068 字节 / 5 页 / attachment",
+          r.status_code == 200 and len(r.data) == 3068
+          and r.headers.get("X-RECOVERY-BACKUP-PAGES") == "5"
+          and "attachment" in r.headers.get("Content-Disposition", "")
+          and r.headers.get("X-HEX-Size") == "3068",
+          f"status={r.status_code} len={len(r.data)}")
+    dl_img = parse_hex_bytes(r.data, "actual_download.hex")
+    check("实际 HTTP 下载的恢复 HEX 独立回读与合并镜像一致",
+          dl_img.ok and dl_img.data == full.backup_map)
+    r = client.get(f"/recovery/download/{sid}?start=0x0000&end=0x0500")
+    check("低簇下载恰含 4 页 1024 数据字节 / 2444 文件字节",
+          r.status_code == 200 and r.headers.get("X-RECOVERY-BACKUP-PAGES") == "4"
+          and len(r.data) == 2444 and len(parse_hex_bytes(r.data).data) == 1024)
+    r = client.get(f"/recovery/download/{sid}?start=0x0600&end=0x0600")
+    check("所选范围无完整页时下载返回 409 且不出 HEX", r.status_code == 409)
+    r = client.get("/recovery/s/" + "f" * 32)
+    check("未知恢复会话工作台返回 404", r.status_code == 404)
+    r = client.get("/recovery/download/" + "f" * 32)
+    check("未知恢复会话下载返回 404", r.status_code == 404)
+
+    # JSON API
+    r = client.post(
+        "/api/recovery/upload",
+        data={"dump_a": (io.BytesIO(ra_raw), "recovery_a_readback.hex"),
+              "dump_b": (io.BytesIO(rb_raw), "recovery_b_readback.hex")},
+        content_type="multipart/form-data",
+    )
+    j = r.get_json()
+    check("POST /api/recovery/upload JSON 200，初始低簇 4 备份且回读核对通过",
+          r.status_code == 200 and j["ok"] and len(j["session_id"]) == 32
+          and j["report"]["backup_count"] == 4 and j["report"]["verify"]["ok"])
+    sid2 = j["session_id"]
+    r = client.post("/api/recovery/range",
+                    json={"session_id": sid2, "start": "0x0000", "end": "0x10100"})
+    jr = r.get_json()
+    check("POST /api/recovery/range 同会话全跨度 5 备份，首补读项 0x0110 conflict",
+          r.status_code == 200 and jr["report"]["backup_count"] == 5
+          and jr["report"]["reread_pages"][0]["first_problem_hex"] == "0x0110"
+          and jr["report"]["reread_pages"][0]["first_problem_kind"] == "conflict"
+          and jr["report"]["download_url"].startswith(f"/recovery/download/{sid2}?"))
+    r = client.post("/api/recovery/range",
+                   data={"session_id": sid2, "start_page": "256", "end_page": "257"})
+    jp = r.get_json()
+    check("POST /api/recovery/range 支持页号参数（256..257 → 0x10000–0x10100）",
+          r.status_code == 200 and jp["report"]["range_start_hex"] == "0x10000"
+          and jp["report"]["reread_pages"][0]["first_problem_hex"] == "0x10190")
+    r = client.post("/api/recovery/range", json={"session_id": "deadbeef"})
+    check("API 范围查询未知会话返回 404", r.status_code == 404)
+    r = client.get("/api/recovery/session/" + sid2)
+    check("GET /api/recovery/session/<sid> 200 含两份文件摘要",
+          r.status_code == 200 and len(r.get_json()["files"]) == 2)
+
+    # 样例与 demo 路由
+    r = client.get("/recovery/demo/recovery")
+    check("GET /recovery/demo/recovery 302 到会话工作台",
+          r.status_code == 302 and "/recovery/s/" in r.headers.get("Location", ""))
+    r = client.get("/api/recovery/demo/recovery")
+    check("GET /api/recovery/demo/recovery 200 初始 4 备份",
+          r.status_code == 200 and r.get_json()["report"]["backup_count"] == 4)
+    r = client.get("/samples/recovery_b_readback.hex")
+    check("GET /samples/recovery_b_readback.hex 白名单原样返回",
+          r.status_code == 200 and r.data == rb_raw)
+
+    # 入口隔离：原配包入口仍严格整档校验
+    r = client.post(
+        "/api/analyze",
+        data={"readback": (io.BytesIO(ra_raw), "recovery_a_readback.hex"),
+              "patch": (io.BytesIO(rb_raw), "recovery_b_readback.hex")},
+        content_type="multipart/form-data",
+    )
+    check("原配包 /api/analyze 对含坏行/截断的恢复档仍返回 422（严格入口未放宽）",
+          r.status_code == 422 and not r.get_json()["ok"] and bool(r.get_json()["errors"]))
 
     print()
     print("=" * 72)

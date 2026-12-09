@@ -110,3 +110,81 @@ python3 scripts/verify_delivery.py
 4. 未做浏览器像素级截图校验（环境无浏览器）；页面为纯 HTML+本地 CSS、无 JS 依赖，
    已通过 HTTP 200/内容断言与 Jinja 渲染（含成功、四类错误、demo、404 各分支）验证。
 5. 按常规交付约定，未执行 git commit（用户未要求）；全部改动均在工作区，可自行审阅后提交。
+
+---
+
+# 六、新增需求交付：读回档恢复入口（2026-12-09）
+
+## 6.1 需求与实现对照
+
+任务：温度记录仪两次读回的闪存档都不完整时，给网页加「读回档恢复」入口；上传同一台记录仪
+同一刷写状态的两份 Intel HEX 后可反复选择页范围、无需重传；输入沿用 00/01/04；只采用校验通过且
+地址可确认的数据；尾部截断不影响前面已确认数据；损坏 04 或类型不明坏行使高地址失去依据，该行到
+下一条有效 04 之间数据不采用；下载 HEX 只收录所选范围内 256 B 齐全且同址无冲突的页且回读一致；
+待补读页各标第一个缺失或冲突绝对地址；原配包入口仍只接收整档校验通过的输入；Docker Compose 可启动。
+
+| # | 需求 | 实现位置 | 验证 |
+|---|---|---|---|
+| R1 | 网页新增恢复入口，主页可达 | `templates/index.html` 顶部导航链接 + 入口横幅（`/recovery`）；`app/templates/recovery.html` 新工作台；`app/static/app.css` 新增样式 | pytest `test_recovery_page_and_home_entry`；curl `GET /` 含 `/recovery` |
+| R2 | 上传两份同机同状态 HEX，上传一次反复选范围不重传 | `server._RECOVERY_SESSIONS`（sid 注册表，1h TTL/32 个）；`POST /recovery/upload` 建会话；`GET /recovery/s/<sid>?start=&end=` 与 `POST /recovery/range/<sid>` 反复渲染；范围表单为无 JS GET | `test_recovery_upload_then_repeated_range_switches_without_reupload`；verify 第三部分同会话高/全范围切换 |
+| R3 | 输入沿用 00/01/04 | `recovery.ALLOWED_RECOVERY_TYPES`；其余类型（含 02/03/05）按类型不明坏行处理 | `test_unknown_type_02_line_invalidates_basis` 等 |
+| R4 | 只采用校验通过且地址可确认的数据记录 | `recovery.parse_recovery_text`：结构完整 + 校验和通过 + `basis_valid` 才把 00 字节入证据 | `test_bad_checksum_data_line_skipped_without_losing_basis`；样例 A 第 18 行坏校验记录被跳过 |
+| R5 | 尾部截断不影响前面已确认数据 | 截断行仅本行丢弃，追加 `eof-missing` info 诊断；此前观测全部保留 | `test_tail_truncation_keeps_all_previous_confirmed_data`；样例 A 第 57 行截断而前 56 行 1504 字节全采纳 |
+| R6 | 损坏 04 / 不明坏行 → 高地址失据，到下一条有效 04 间数据不采用 | `BasisGap(start_line, end_line)` + `basis_valid` 状态机；坏 04（校验错/长度非 2/截断/过长）、无冒号/非 hex/短于 8 字符/未知类型均触发；有效 04 恢复；无后续 04 则延续到 EOF | 4 个解析器单测精确断言行区间 `(28,33)`、`(47,52)`、`(1,3)`、`(2,None)` |
+| R7 | 下载 HEX 只收所选范围内 256 B 齐全且同址无冲突页 | `recovery.analyze_range` 双档证据合并 + 页级判定；`backup_map` 仅含 backup 页 256 共识字节；`build_hex_text` 生成 | 样例全跨度恰 5 页/1280 字节/3068 B；`test_recovery_download_..._roundtrips` |
+| R8 | 回读时地址和值一致 | `recovery.verify_recovery_hex` 用严格解析器回解析生成 HEX 并逐地址比对 + 越界检查；HTTP 下载实测 | verify「生成 HEX 重新解析…一致」「实际 HTTP 下载…一致」；gunicorn + curl 下载 3068 B 回解析 1280 字节 0 issue |
+| R9 | 待补读页各标第一个缺失/冲突绝对地址 | `PageReport.first_problem_address`（缺失/冲突地址取最小）+ `first_problem_message`（含两档文件名、行号、值）；HTML 补读清单表 + JSON `reread_pages[].first_problem_hex/kind` | 样例：`0x0100→conflict 0x0110`、`0x0500→missing 0x0540`、`0x10100→conflict 0x10190`（跨 64KiB） |
+| R10 | 原配包入口仅接收整档校验通过输入 | 未改动 `hexintel.parse_hex_text` 严格路径；`/analyze`、`/api/analyze` 行为不变；含坏行的恢复样例上传原配包接口仍 422 | `test_strict_package_entry_still_requires_whole_file_validation`；原 26 测试 + verify 前 30 项全绿 |
+| R11 | Docker Compose 启动 | 复用同一 `Dockerfile`（COPY app/samples 整目录，新文件自动入镜）与 `docker-compose.yml`（8000:8000、单 worker 与内存注册表匹配）；新增路由无新依赖 | 用 Dockerfile 同款 gunicorn 命令（`-w 1 --threads 4 -b 0.0.0.0:8000 app.server:app`，本次实测绑 127.0.0.1:8010）curl 全链路通过；**沙箱仍无 docker CLI/daemon，未实际构建镜像**（同前五节限制） |
+| R12 | 自动化接口与可测试性 | `POST /api/recovery/upload`（别名 `/api/recovery/analyze`）、`POST|GET /api/recovery/range`、`GET /api/recovery/session/<sid>`、`GET /api/recovery/demo/<key>`；HTML 路由 `/recovery`、`POST /recovery/upload`（别名 `/recovery/analyze`）、`GET /recovery/s/<sid>`、`POST /recovery/range/<sid>`、`GET /recovery/download/<sid>`、`GET /recovery/demo/<key>`（`/readback`、`/recover` 为 `/recovery` 跳转别名；上传时可带 start/end 初范围） | 23 个新 pytest 用例 + verify 新增 30 项全通过 |
+
+## 6.2 新增/修改文件
+
+| 文件 | 说明 |
+|---|---|
+| `app/recovery.py`（新增，约 470 行） | 容错恢复解析器（逐行取证、04 盲区状态机、诊断/BasisGap 数据类）、页范围解析与上限、证据合并、256 B 页判定、首问题定位、备份 HEX 生成与回读核对、页簇建议 |
+| `app/templates/recovery.html`（新增） | 恢复页：流程说明、会话与两档逐行诊断（可展开）、页范围 GET 表单与快捷页簇、统计卡、回读核对条、下载盒、补读清单表、可备份页表、全部页明细、上传表单、恢复样例卡、规则 |
+| `app/server.py`（修改） | 恢复会话注册表与选择器；11 个恢复路由（HTML + JSON + demo + 下载）；样例白名单纳入 `recovery_*`；新增 `Response/redirect` 导入；配包路由零改动 |
+| `app/templates/index.html`（修改） | 顶部 `.topnav` 增加「📚 读回档恢复入口 →」；流程前增加入口横幅（说明 + CTA）；运行方式增加 `/recovery` 说明 |
+| `app/static/app.css`（修改） | 新增 topnav/入口横幅、恢复文件卡/诊断列表/盲区标签、范围表单与快捷按钮、恢复统计卡与徽章、补读/备份行、明细折叠、响应式规则 |
+| `scripts/make_samples.py`（修改） | 新增 `build_recovery()` 与辅助函数，生成 `samples/recovery_a_readback.hex`（56 换行/57 行）与 `recovery_b_readback.hex`（57 行）；重新生成既有 10 个样例与 HEAD 版本逐字节一致（确定性未破坏） |
+| `samples/recovery_a_readback.hex`、`samples/recovery_b_readback.hex`（新增） | 综合恢复样例：坏校验 00 行（A:18）、损坏 04 盲区（A:28→33）、尾部截断（A:57）、不明类型 02 盲区（B:47→52）、两处冲突（0x0110、0x10190）、一处缺口（0x0540） |
+| `samples/README.md`（修改） | 新增恢复样例场景表、坏行/取证区间表与预期数字 |
+| `tests/test_recovery.py`（新增，23 用例） | 解析规则 8、合并/判定/范围 5、HTTP 全链路（含别名与上传时范围）10 |
+| `scripts/verify_delivery.py`（修改） | 新增第三部分 30 项恢复自检；总计 **60/60 通过** |
+| `README.md`（修改） | 双入口说明、`/recovery` 使用流程与规则表、完整路由表、目录结构、测试计数（pytest 48 / verify 60） |
+
+## 6.3 实测结果（本环境真实执行，2026-12-09）
+
+环境：Python 3.11.2（系统无 pip，已用 get-pip 装用户级 pip 并安装 `Flask==3.0.3`、`gunicorn==23.0.0`、`pytest`）；
+沙箱无 docker。
+
+1. `python3 -m pytest tests/` → **49 passed**（原 26 全部保持通过 + 新增 23）。
+2. `python3 scripts/verify_delivery.py` → 退出码 0，**合计 60 项检查通过 60、失败 0**（原 30 项配包检查 + 新 30 项恢复检查）。
+3. 以 Dockerfile 同款 gunicorn 命令在 `127.0.0.1:8010` 启动并 curl 实测（核验后已停止）：
+   - `GET /healthz` → `{"status":"ok"}`；`GET /recovery` → 200；`GET /static/app.css` → 200（18304 B）；`GET /` → 200。
+   - `POST /recovery/upload`（curl `-F` 上传两份 recovery 样例）→ 200，工作台 30615 B，含会话 sid 与低簇判定。
+   - `GET /recovery/s/<sid>?start=0x0000&end=0x10100` → 200（383504 B，含 258 页明细），页面含 `0x0110/0x0540/0x10190`、可备份/需补读清单与下载名。
+   - `GET /recovery/download/<sid>?start=0x0000&end=0x10100` → 200，**3068 B**，
+     `Content-Disposition: attachment; filename="readback_recovery_backup.hex"`、
+     `X-HEX-Size: 3068`、`X-RECOVERY-BACKUP-PAGES: 5`；把实际下载字节重新解析 → 合法、**1280 数据字节、0 issue**，
+     与引擎合并镜像逐地址一致。
+   - 同服务回归原配包：`POST /analyze` cross64 → 成功页含 `770/1868/配包生成成功` 与令牌；`GET /download/<token>` → 200/1868 B；
+     `GET /recovery/demo/recovery` → 302 到 `/recovery/s/<sid>?start=0x0000&end=0x0500`。
+4. 样例关键数字（恢复综合样例）：
+   - A 档采纳 47 条记录 / 1504 字节；B 档采纳 48 条记录 / 1536 字节；
+   - 低簇 `0x0000–0x0500`：备份 4 页（1024 B HEX，文件 2444 B），补读 2 页（`0x0100` 冲突首址 `0x0110`、`0x0500` 缺失首址 `0x0540`）；
+   - 高簇 `0x10000–0x10100`：备份 1 页（256 B，HEX 636 B），补读 `0x10100` 冲突首址 `0x10190`；
+   - 全跨度 258 页：备份 5 页 / 1280 数据字节 / HEX 3068 B（40 条 00 + 1 条 04 + 1 条 01 = 42 行），补读 253 页。
+
+## 6.4 限制与说明
+
+1. 仍未在本沙箱实际执行 `docker compose up --build`（无 docker CLI/daemon/sock，无 sudo）；
+   已用与 Dockerfile CMD 等价的 gunicorn 命令完成真实 HTTP 验证，且新代码无新增第三方依赖。
+2. 恢复会话与配包令牌一样存于单进程内存（TTL 1h、上限 32），Compose 沿用 `gunicorn -w 1`；多副本部署需改共享存储/签名令牌。
+3. 页范围单次上限 65536 页（16 MiB 地址跨度），防止误填超大跨度；正常记录仪 Flash（≤ 数 MiB）远小于此。
+4. 未做浏览器像素级截图（环境无浏览器）；页面为纯 HTML + 本地 CSS、**无 JavaScript**，所有交互（上传、切范围、下载）均为标准表单/链接，
+   已通过 Flask test client 全分支与真实 gunicorn + curl 验证。
+5. 恢复判定采用题目给定的保守取证模型：盲区区间内的数据即使校验正确也不采用（因绝对地址高 16 位失去依据）；
+   单档完整覆盖、另一档无证据的页按「256 齐全且同址无冲突」判为可备份，并在表中标注 `单档补齐` 与每档覆盖字节数，
+   供维修员判断证据强度；两档 256 地址全部互证的页标 `双读一致`。

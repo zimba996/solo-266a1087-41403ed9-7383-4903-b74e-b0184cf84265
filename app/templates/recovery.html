@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>读回档恢复 · 双读回合并备份 · 温度记录仪离线工具</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <div class="brand">
+      <span class="brand-mark">📚</span>
+      <div>
+        <h1>读回档恢复 · 两份读回合并备份</h1>
+        <p class="brand-sub">同一记录仪 · 同一刷写状态的两份不完整 Intel HEX · 页级备份判定 · 仅 00 / 01 / 04 · 全程离线</p>
+      </div>
+    </div>
+    <nav class="topnav">
+      <a class="topnav-link" href="/">🔧 参数配包入口</a>
+      <span class="offline-badge">● 本地 Flask 服务</span>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+  <section class="flow" aria-label="恢复流程">
+    <ol class="flow-steps flow-steps-4">
+      <li><span class="step-no">1</span>上传同一台记录仪两次读回的两份 HEX（都不完整也可以）</li>
+      <li><span class="step-no">2</span>容错取证：只取校验通过、地址可确认的 00 记录；坏 04 / 不明坏行后的盲区数据剔除</li>
+      <li><span class="step-no">3</span>反复选择页范围，合并两份证据逐页判定齐全与冲突</li>
+      <li><span class="step-no">4</span>下载只含“256 B 齐全且同址无冲突”页的备份 HEX；其余页按首地址补读</li>
+    </ol>
+  </section>
+
+  {% if rctx and rctx.fatal %}
+  <section class="panel panel-error" id="result">
+    <div class="panel-head error-head">
+      <h2>⛔ 恢复会话未能建立</h2>
+      <p>请按下面的提示重新上传；恢复入口采用容错解析，单个坏行不会丢弃此前已确认的数据。</p>
+    </div>
+    <ul class="issue-list">
+      {% for msg in rctx.fatal %}
+      <li class="issue issue-format">
+        <p class="issue-msg">{{ msg }}</p>
+      </li>
+      {% endfor %}
+    </ul>
+    <div class="actions">
+      <a class="btn btn-secondary" href="#upload">↓ 重新上传两份读回档</a>
+      <a class="btn btn-ghost" href="/">返回参数配包入口</a>
+    </div>
+  </section>
+  {% endif %}
+
+  {% if rctx and rctx.sid %}
+  <section class="panel panel-session" id="session">
+    <div class="panel-head">
+      <h2>🗂 恢复会话已建立 —— 切换页范围无需重传</h2>
+      <p>
+        会话号 <code>{{ rctx.sid[:8] }}</code>（内存保留 1 小时）。下方所有范围检查都复用本次上传的两份文件；
+        每份文件的逐行取证结论如下，<strong>只有校验通过且地址可确认的数据</strong>进入合并判定。
+      </p>
+    </div>
+    <div class="rec-file-grid">
+      {% for f in rctx.files %}
+      <article class="rec-file-card">
+        <h3>📄 {{ f.filename }}</h3>
+        <ul class="rec-file-meta">
+          <li>记录行 <strong>{{ f.line_count }}</strong> 行；EOF 位于第 {{ f.eof_line if f.eof_line else '—（缺 EOF，疑似尾部截断）' }} 行</li>
+          <li>采纳数据记录 <strong>{{ f.adopted_records }}</strong> 条 · 确认字节 <strong>{{ f.usable_data_bytes }}</strong> · 覆盖不同地址 <strong>{{ f.unique_address_count }}</strong> 个</li>
+          <li>确认地址范围 <code>{{ f.min_address_hex or '—' }}</code> ~ <code>{{ f.max_address_hex or '—' }}</code></li>
+          <li>诊断计数：错误 {{ f.error_count }} · 警告 {{ f.warn_count }} · 信息 {{ f.info_count }}</li>
+        </ul>
+        {% if f.basis_gaps %}
+        <div class="basis-gap-box">
+          <strong>⚠ 高地址依据失效区间（其间 00 数据不采用）：</strong>
+          {% for g in f.basis_gaps %}
+          <span class="tag tag-basis">第 {{ g.start_line }} 行坏行 → 下一条有效 04 在{{ g.end_line_label }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+        <details class="diag-details">
+          <summary>查看逐行取证诊断（{{ f.diagnostics|length }} 条）</summary>
+          <ul class="diag-list">
+            {% for d in f.diagnostics %}
+            <li class="diag diag-{{ d.severity }}">
+              <span class="tag tag-line">{% if d.line is not none %}第 {{ d.line }} 行{% else %}文末{% endif %}</span>
+              <span class="tag tag-kind-{{ d.kind }}">{{ d.kind }}</span>
+              {% if d.basis_invalidated %}<span class="tag tag-basis">动摇高地址依据</span>{% endif %}
+              <span class="diag-msg">{{ d.message }}</span>
+            </li>
+            {% endfor %}
+          </ul>
+        </details>
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="panel range-panel" id="range">
+    <div class="panel-head">
+      <h2>🔎 选择要检查的页范围（可反复选择）</h2>
+      <p>输入<strong>页首绝对地址</strong>（十六进制，如 <code>0x0000</code>、<code>0x0500</code>、<code>0x10000</code>），范围含起始页与结束页；非 256 B 对齐的值自动向下对齐。</p>
+    </div>
+    <form method="get" action="/recovery/s/{{ rctx.sid }}" class="range-form">
+      <label class="range-field">起始页
+        <input type="text" name="start" value="{{ rctx.start_hex }}" autocomplete="off" spellcheck="false" placeholder="0x0000" aria-label="起始页首地址（十六进制）">
+      </label>
+      <span class="range-dash">—</span>
+      <label class="range-field">结束页（含本页）
+        <input type="text" name="end" value="{{ rctx.end_hex }}" autocomplete="off" spellcheck="false" placeholder="0x0500" aria-label="结束页首地址（十六进制）">
+      </label>
+      <button type="submit" class="btn btn-primary">🔍 检查该范围</button>
+    </form>
+    <div class="range-presets">
+      <span class="range-presets-label">快捷范围：</span>
+      {% for c in rctx.clusters %}
+      <a class="btn btn-ghost btn-sm" href="/recovery/s/{{ rctx.sid }}?start={{ c.start_hex }}&amp;end={{ c.end_hex }}">{{ c.label }}</a>
+      {% endfor %}
+      <a class="btn btn-ghost btn-sm" href="/recovery/s/{{ rctx.sid }}?start={{ rctx.full_start_hex }}&amp;end={{ rctx.full_end_hex }}">全部已见跨度 {{ rctx.full_start_hex }}–{{ rctx.full_end_hex }}</a>
+    </div>
+  </section>
+
+  {% set rep = rctx.report %}
+  <section class="panel panel-recovery-result" id="result">
+    <div class="panel-head">
+      <h2>📊 范围判定结果：{{ rep.range_start_hex }} – {{ rep.range_end_hex }}（共 {{ rep.page_count }} 页）</h2>
+      <p>
+        判定口径：页内 256 个地址在两份读回的<strong>已确认证据</strong>中全部存在，且同址观测值一致 →
+        <span class="badge badge-inplace">可留作备份</span>；否则 →
+        <span class="badge badge-error">需要补读</span>，并标出页内第一个缺失或冲突的绝对地址。
+      </p>
+    </div>
+
+    <div class="stat-grid stat-grid-rec">
+      <div class="stat-card stat-range">
+        <div class="stat-label">本次检查页范围</div>
+        <div class="stat-value stat-value-sm">{{ rep.page_count }} <span class="stat-unit">页</span></div>
+        <div class="stat-sub mono">{{ rep.range_start_hex }} – {{ rep.range_end_hex }}</div>
+      </div>
+      <div class="stat-card stat-backup">
+        <div class="stat-label">✅ 可留作备份的页</div>
+        <div class="stat-value">{{ rep.backup_count }} <span class="stat-unit">页</span></div>
+        <div class="addr-chips">
+          {% for h in rep.backup_pages %}
+          <a class="chip chip-backup chip-link" href="/recovery/s/{{ rctx.sid }}?start={{ h }}&amp;end={{ h }}" title="只检查此页">{{ h }}</a>
+          {% else %}<span class="muted">当前范围没有完整一致页</span>{% endfor %}
+        </div>
+      </div>
+      <div class="stat-card stat-reread">
+        <div class="stat-label">⚠ 需要补读的页</div>
+        <div class="stat-value">{{ rep.reread_count }} <span class="stat-unit">页</span></div>
+        <div class="stat-sub">首个问题合计：缺失地址 {{ rep.total_missing }} 个 · 冲突地址 {{ rep.total_conflicts }} 个</div>
+      </div>
+    </div>
+
+    <div class="sim-box {{ 'sim-ok' if rep.verify.ok else 'sim-bad' }}">
+      <strong>🔁 备份 HEX 回读核对：{{ '通过' if rep.verify.ok else '不一致' }}</strong>
+      <span>
+        对将下载的 HEX 重新解析并逐地址回读：核对 <strong>{{ rep.verify.checked_bytes }}</strong> 个地址
+        （解析得到 {{ rep.verify.parsed_bytes if rep.verify.parsed_bytes is not none else 0 }} 字节），
+        地址与值不一致 <strong>{{ rep.verify.mismatches|length }}</strong> 处。
+        下载文件仅含所选范围内的完整无冲突页。
+      </span>
+    </div>
+
+    <div class="download-box">
+      {% if rep.backup_count > 0 %}
+      <a class="btn btn-primary btn-large" href="{{ rctx.download_url }}" download="readback_recovery_backup.hex">
+        ⬇ 下载恢复备份 Intel HEX（{{ rep.hex_size }} 字节 · {{ rep.backup_count }} 页 / {{ rep.backup_count * 256 }} 数据字节）
+      </a>
+      <a class="btn btn-secondary" href="#reread-list">查看补读清单</a>
+      <p class="download-hint">
+        文件只收录当前范围 <code>{{ rep.range_start_hex }}–{{ rep.range_end_hex }}</code> 内
+        256 字节齐全且同址无冲突的 {{ rep.backup_count }} 页；仅含 00/04/01 记录，校验和重算、末尾 01 EOF。
+        切换范围后请以新页面的下载按钮为准。
+      </p>
+      {% else %}
+      <div class="rec-no-backup">
+        <strong>当前所选范围内没有可收录的页。</strong>
+        所有页都存在缺失或冲突；请扩大/改选范围，或按下方补读清单重新读回对应页后再次上传。
+      </div>
+      {% endif %}
+    </div>
+
+    <h3 class="section-title" id="reread-list">🧭 需要补读的页 —— 各标出第一个缺失 / 冲突绝对地址</h3>
+    <div class="table-wrap">
+      <table class="plan-table rec-table">
+        <thead>
+          <tr>
+            <th>页起始绝对地址</th><th>页号</th><th>问题类型</th><th>第一个问题地址</th>
+            <th>判定说明（含两份文件行号与值）</th><th>两档覆盖</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for p in rep.pages if p.status == 'reread' %}
+          <tr class="row-reread">
+            <td class="mono"><strong>{{ p.page_hex }}</strong></td>
+            <td class="num">{{ p.page_index }}</td>
+            <td>
+              {% if p.first_problem_kind == 'conflict' %}
+              <span class="badge badge-error">同址冲突</span>
+              {% else %}
+              <span class="badge badge-reread-missing">字节缺失</span>
+              {% endif %}
+            </td>
+            <td class="mono"><strong class="text-warn">{{ p.first_problem_hex }}</strong></td>
+            <td class="reason rec-reason">{{ p.first_problem_message }}</td>
+            <td class="mono coverage-cell">
+              {% for c in p.coverage %}<div>{{ c.filename }}：{{ c.coverage_hex }}</div>{% endfor %}
+            </td>
+            <td><a class="btn btn-ghost btn-sm" href="/recovery/s/{{ rctx.sid }}?start={{ p.page_hex }}&amp;end={{ p.page_hex }}">只检查此页</a></td>
+          </tr>
+        {% else %}
+          <tr><td colspan="7" class="muted" style="text-align:center;padding:18px">当前范围内所有页均 256 字节齐全且同址无冲突，没有需要补读的页 🎉</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <h3 class="section-title">✅ 可留作备份的页（点击页地址可单页复核）</h3>
+    <div class="table-wrap">
+      <table class="plan-table rec-table">
+        <thead><tr><th>页起始地址</th><th>页号</th><th>已知字节</th><th>双档共同确认地址数</th><th>两档覆盖</th><th>复核</th></tr></thead>
+        <tbody>
+        {% for p in rep.pages if p.status == 'backup' %}
+          <tr class="row-backup">
+            <td class="mono"><strong>{{ p.page_hex }}</strong></td>
+            <td class="num">{{ p.page_index }}</td>
+            <td class="num">{{ p.known_count }}/256</td>
+            <td class="num">{{ p.dual_source_count }}/256 {% if p.fully_cross_checked %}<span class="badge badge-inplace">双读一致</span>{% else %}<span class="badge badge-single-source">单档补齐</span>{% endif %}</td>
+            <td class="mono coverage-cell">
+              {% for c in p.coverage %}<div>{{ c.filename }}：{{ c.coverage_hex }}</div>{% endfor %}
+            </td>
+            <td><a class="btn btn-ghost btn-sm" href="/recovery/s/{{ rctx.sid }}?start={{ p.page_hex }}&amp;end={{ p.page_hex }}">只检查此页</a></td>
+          </tr>
+        {% else %}
+          <tr><td colspan="6" class="muted" style="text-align:center;padding:18px">当前范围没有可备份页</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <details class="full-pages-details">
+      <summary>查看当前范围全部 {{ rep.page_count }} 页明细</summary>
+      <div class="table-wrap">
+        <table class="plan-table rec-table">
+          <thead><tr><th>页起始地址</th><th>状态</th><th>已知</th><th>缺失</th><th>冲突</th><th>第一个问题地址</th><th>说明</th></tr></thead>
+          <tbody>
+          {% for p in rep.pages %}
+            <tr class="row-{{ p.status }}">
+              <td class="mono">{{ p.page_hex }}</td>
+              <td>{% if p.status == 'backup' %}<span class="badge badge-inplace">可备份</span>{% else %}<span class="badge badge-error">需补读</span>{% endif %}</td>
+              <td class="num">{{ p.known_count }}</td>
+              <td class="num">{{ p.missing_count }}</td>
+              <td class="num">{{ p.conflict_count }}</td>
+              <td class="mono">{{ p.first_problem_hex or '—' }}</td>
+              <td class="reason">{{ p.first_problem_message }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+  {% endif %}
+
+  <section class="panel" id="upload">
+    <div class="panel-head">
+      <h2>① 上传两份读回档（建立恢复会话）</h2>
+      <p>
+        两份文件必须来自<strong>同一台温度记录仪、同一刷写状态</strong>的两次读回；各自不完整、含坏行或尾部截断均可以。
+        输入仍只允许 <code>:00</code> / <code>:01</code> / <code>:04</code> 三类记录。上传后在上方反复选择页范围，<strong>无需再次上传</strong>。
+      </p>
+    </div>
+    <form method="post" action="/recovery/upload" enctype="multipart/form-data" class="upload-form">
+      <div class="file-field">
+        <label for="readback_a">第一次读回档（Intel HEX）</label>
+        <input type="file" id="readback_a" name="readback_a" accept=".hex,.ihex,.txt,text/plain" required>
+        <p class="field-hint">容错解析：坏校验数据行跳过；损坏 04 / 不明坏行后的盲区数据不采用。</p>
+      </div>
+      <div class="file-field">
+        <label for="readback_b">第二次读回档（同一刷写状态，Intel HEX）</label>
+        <input type="file" id="readback_b" name="readback_b" accept=".hex,.ihex,.txt,text/plain" required>
+        <p class="field-hint">与第一份按绝对地址合并：互补缺口、同址比对冲突。</p>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary btn-large">📚 上传并建立恢复会话</button>
+        <button type="reset" class="btn btn-ghost">清空选择</button>
+      </div>
+    </form>
+    <p class="api-hint">自动化接口：<code>POST /api/recovery/upload</code>（multipart 字段 <code>readback_a</code>/<code>readback_b</code>）
+      取得 <code>session_id</code> 后，反复 <code>POST /api/recovery/range</code>（JSON <code>{"session_id":…,"start":"0x0000","end":"0x0500"}</code>）即可切换范围。</p>
+  </section>
+
+  <section class="panel" id="recovery-samples">
+    <div class="panel-head">
+      <h2>② 读回恢复内置样例（随仓库 <code>samples/</code> 与 Docker 镜像提供）</h2>
+      <p>综合样例刻意植入：校验和坏数据行、损坏的 04、类型不明的 02 坏行、高地址盲区、尾部截断、两处同址冲突与一处真实缺口。</p>
+    </div>
+    <div class="sample-grid">
+      {% for key, sc in recovery_scenarios.items() %}
+      <article class="sample-card sample-bad">
+        <h3>{{ sc.title }}<span class="badge badge-inplace">恢复演示</span></h3>
+        <p>{{ sc.desc }}</p>
+        <div class="sample-files">
+          <a href="/samples/{{ sc.a }}" download>📥 {{ sc.a }}</a>
+          <a href="/samples/{{ sc.b }}" download>📥 {{ sc.b }}</a>
+        </div>
+        <a class="btn btn-secondary btn-block" href="/recovery/demo/{{ key }}">▶ 直接运行恢复样例</a>
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="panel rules-panel">
+    <div class="panel-head">
+      <h2>恢复判定规则（与参数配包入口相互独立）</h2>
+    </div>
+    <div class="rules-grid">
+      <div>
+        <h4>只采用可确认数据</h4>
+        <ul>
+          <li>仅采纳<strong>校验和通过</strong>且绝对地址有依据的 <code>00</code> 记录。</li>
+          <li>尾部截断只丢弃最后不完整行，<strong>前面已确认数据不受影响</strong>。</li>
+          <li>校验和坏的 00 行仅跳过本行字节。</li>
+        </ul>
+      </div>
+      <div>
+        <h4>高地址依据失效区间</h4>
+        <ul>
+          <li>损坏的 <code>04</code>（校验错 / 长度非 2 / 截断）或类型不明坏行（含 <code>02/03/05</code>）→ 高 16 位基址失去依据。</li>
+          <li>从该行到<strong>下一条有效 04</strong>之间的 <code>00</code> 数据一律不采用；之后自动恢复。</li>
+          <li>到文件尾仍无有效 04，则盲区延续到文件尾。</li>
+        </ul>
+      </div>
+      <div>
+        <h4>页级备份与补读</h4>
+        <ul>
+          <li>页（256 B）内 256 个地址都有已确认证据、且同址值一致 → 可留作备份，收入下载 HEX。</li>
+          <li>任一地址无证据（缺失）或两档值不同（冲突）→ 需补读，标出<strong>第一个</strong>问题绝对地址。</li>
+          <li>下载 HEX 重新解析回读，地址与值逐字节核对一致；原配包入口仍只接受整档校验通过的输入。</li>
+        </ul>
+      </div>
+    </div>
+    <div class="actions" style="margin-top:18px">
+      <a class="btn btn-secondary" href="/">🔧 前往参数配包入口（严格整档校验）</a>
+      <a class="btn btn-ghost" href="/healthz">健康检查 /healthz</a>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="container">
+    温度记录仪读回档恢复工具 · 离线 Flask 应用 · 两份读回容错合并 · 256 B 页级备份 / 补读判定 · 样例覆盖坏 04、不明类型坏行、尾部截断、同址冲突与缺口
+  </div>
+</footer>
+</body>
+</html>
