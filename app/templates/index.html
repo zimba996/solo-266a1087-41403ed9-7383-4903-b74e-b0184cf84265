@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>温度记录仪参数配包工具 · 离线 Intel HEX</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <div class="brand">
+      <span class="brand-mark">🌡</span>
+      <div>
+        <h1>温度记录仪参数配包工具</h1>
+        <p class="brand-sub">闪存读回档 × 参数补丁 · Intel HEX（仅 00 / 01 / 04 记录）· 全程离线</p>
+      </div>
+    </div>
+    <span class="offline-badge">● 本地 Flask 服务</span>
+  </div>
+</header>
+
+<main class="container">
+
+  <section class="flow" aria-label="处理流程">
+    <ol class="flow-steps">
+      <li><span class="step-no">1</span>上传两份 HEX：闪存读回档、参数补丁</li>
+      <li><span class="step-no">2</span>按绝对地址比对，校验和 / 重叠 / 截断逐行检查</li>
+      <li><span class="step-no">3</span>按 256 B 页判定 0→1 位，生成擦页与写入清单</li>
+      <li><span class="step-no">4</span>模拟擦写回读通过后，下载配包 HEX</li>
+    </ol>
+  </section>
+
+  {% if ctx and ctx.source == 'demo' and ctx.demo_title %}
+  <div class="demo-banner">
+    正在查看内置样例：<strong>{{ ctx.demo_title }}</strong>
+    {% if demo_key %}（<a href="/demo/{{ demo_key }}">刷新</a>）{% endif %}
+    <a class="link-back" href="/">返回上传页</a>
+  </div>
+  {% endif %}
+
+  {% if ctx and not ctx.ok %}
+  <section class="panel panel-error" id="result">
+    <div class="panel-head error-head">
+      <h2>⛔ 检查未通过 —— 已阻止生成下载包</h2>
+      <p>以下问题必须先修正源文件后重新上传；<strong>有错就不给下载</strong>。每条问题均标明文件与行号（地址类问题给出绝对地址）。</p>
+    </div>
+    <ul class="issue-list">
+      {% for e in ctx.errors %}
+      <li class="issue issue-{{ e.kind }}">
+        <div class="issue-tags">
+          <span class="tag tag-kind">{{ e.kind_label }}</span>
+          {% if e.filename %}<span class="tag tag-file">📄 {{ e.filename }}</span>{% endif %}
+          {% if e.line is not none %}<span class="tag tag-line">第 {{ e.line }} 行</span>{% endif %}
+          {% if e.address_hex %}<span class="tag tag-addr">地址 {{ e.address_hex }}</span>{% endif %}
+        </div>
+        <p class="issue-msg">{{ e.message }}</p>
+      </li>
+      {% endfor %}
+    </ul>
+    <div class="actions">
+      <a class="btn btn-secondary" href="/">← 重新上传文件</a>
+      <a class="btn btn-ghost" href="#samples">查看内置样例</a>
+    </div>
+  </section>
+  {% endif %}
+
+  {% if ctx and ctx.ok %}
+  <section class="panel panel-success" id="result">
+    <div class="panel-head success-head">
+      <h2>✅ 配包生成成功 —— 模拟擦写并回读一致</h2>
+      <p>
+        读回档 <code>{{ ctx.readback_name }}</code> ＋ 补丁 <code>{{ ctx.patch_name }}</code>
+        {% if ctx.source == 'demo' %}（内置样例）{% endif %}
+        已按清单完成模拟：擦除 → 写入 → 回读比对。
+      </p>
+    </div>
+
+    <div class="stat-grid">
+      <div class="stat-card stat-erase">
+        <div class="stat-label">擦除页地址（每页 256 B）</div>
+        <div class="stat-value">{{ ctx.erase_pages|length }} <span class="stat-unit">页</span></div>
+        <div class="addr-chips">
+          {% for p in ctx.erase_pages %}
+          <span class="chip chip-erase" title="十进制起始地址 {{ p.address }}">{{ p.hex }}</span>
+          {% else %}
+          <span class="muted">无擦除页（全部改动均可免擦直接编程）</span>
+          {% endfor %}
+        </div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">要写入的数据字节数</div>
+        <div class="stat-value">{{ ctx.write_byte_count }} <span class="stat-unit">字节</span></div>
+        <div class="stat-sub">= 擦页整页写回 {{ ctx.erase_pages|length * 256 }} B ＋ 免擦页改动
+          {{ ctx.write_byte_count - ctx.erase_pages|length * 256 }} B</div>
+      </div>
+      <div class="stat-card stat-hex">
+        <div class="stat-label">下载的 Intel HEX 文件大小</div>
+        <div class="stat-value">{{ ctx.hex_size }} <span class="stat-unit">字节</span></div>
+        <div class="stat-sub">约 {{ ctx.hex_size_kib }} KiB · {{ ctx.hex_line_count }} 行记录（含 04/01）</div>
+      </div>
+    </div>
+
+    {% if ctx.simulation %}
+    <div class="sim-box {{ 'sim-ok' if ctx.simulation.ok else 'sim-bad' }}">
+      <strong>🔁 模拟擦写回读：{{ '通过' if ctx.simulation.ok else '失败' }}</strong>
+      <span>
+        模拟擦除页：
+        {% if ctx.simulation.erased_page_hex %}
+          {% for h in ctx.simulation.erased_page_hex %}<code>{{ h }}</code>{% if not loop.last %}、{% endif %}{% endfor %}
+        {% else %}无{% endif %}；
+        回读比对 <strong>{{ ctx.simulation.checked_bytes }}</strong> 个读回地址，
+        不一致 <strong>{{ ctx.simulation.mismatches|length }}</strong> 处。
+        规则核验：补丁字节＝新值，其余读回字节＝原值。
+      </span>
+    </div>
+    {% endif %}
+
+    <div class="download-box">
+      <a class="btn btn-primary btn-large" href="{{ ctx.download_url }}" download="temperature_recorder_config.hex">
+        ⬇ 下载配包 Intel HEX（{{ ctx.hex_size }} 字节）
+      </a>
+      <a class="btn btn-secondary" href="/">重新配包</a>
+      <p class="download-hint">下载文件仅含 00 / 04 / 01 记录；烧录时请先按上方擦除页地址执行整页擦除，再写入本 HEX。</p>
+    </div>
+
+    <h3 class="section-title">📋 逐页擦写清单</h3>
+    <div class="table-wrap">
+      <table class="plan-table">
+        <thead>
+          <tr><th>页起始绝对地址</th><th>处置方式</th><th>页内参数改动</th><th>写入字节</th><th>判定依据</th></tr>
+        </thead>
+        <tbody>
+        {% for p in ctx.page_plans %}
+          <tr class="row-{{ p.kind }}">
+            <td class="mono"><strong>{{ p.page_hex }}</strong><br><span class="muted">页号 {{ (p.page_start // 256) }}</span></td>
+            <td>
+              {% if p.kind == 'erase' %}<span class="badge badge-erase">擦整页后写回</span>
+              {% else %}<span class="badge badge-inplace">免擦 · 只写改动字节</span>{% endif %}
+            </td>
+            <td>
+              {% for c in p.changes %}
+                <div class="change-line">
+                  <code>{{ c.address_hex }}</code>
+                  <span class="mono">{{ c.old_hex }} → {{ c.new_hex }}</span>
+                  {% if c.erase_required %}<span class="flag flag-up">含 0→1 位 {{ c.up_hex }}</span>{% else %}<span class="flag flag-down">仅 1→0</span>{% endif %}
+                  <span class="muted">补丁第 {{ c.patch_line }} 行</span>
+                </div>
+              {% endfor %}
+            </td>
+            <td class="num">{{ p.write_byte_count }}</td>
+            <td class="reason">
+              {% if p.kind == 'erase' %}
+                存在位需从 0 改成 1，未擦除无法编程；擦后整页 FF，故写回完整 {{ p.write_byte_count }} B 目标页。
+              {% else %}
+                所有改动位均只能 1→0（<code>new &amp; ~old = 0</code>），直接写 {{ p.write_byte_count }} 个改动字节即可。
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <h3 class="section-title">🔎 全部参数改动（按绝对地址）</h3>
+    <div class="table-wrap">
+      <table class="detail-table">
+        <thead>
+          <tr><th>绝对地址</th><th>读回原值</th><th>补丁新值</th><th>0→1 位掩码</th><th>1→0 位掩码</th><th>所在页处置</th><th>补丁行号</th></tr>
+        </thead>
+        <tbody>
+        {% for c in ctx.changes %}
+          <tr>
+            <td class="mono"><strong>{{ c.address_hex }}</strong></td>
+            <td class="mono">{{ c.old_hex }}（{{ c.old }}）</td>
+            <td class="mono"><strong>{{ c.new_hex }}</strong>（{{ c.new }}）</td>
+            <td class="mono {{ 'text-warn' if c.erase_required else 'muted' }}">{{ c.up_hex }}</td>
+            <td class="mono">{{ c.down_hex }}</td>
+            <td>{% if c.erase_required %}<span class="badge badge-erase">擦页 {{ c.page_hex }}</span>{% else %}<span class="badge badge-inplace">免擦 {{ c.page_hex }}</span>{% endif %}</td>
+            <td class="num">{{ c.patch_line }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="panel" id="upload">
+    <div class="panel-head">
+      <h2>① 上传两份 Intel HEX</h2>
+      <p>两份文件都只允许 <code>:00</code> 数据、<code>:01</code> EOF、<code>:04</code> 扩展线性地址记录；按绝对地址（04 高 16 位 ＋ 记录地址）比对。</p>
+    </div>
+    <form method="post" action="/analyze" enctype="multipart/form-data" class="upload-form">
+      <div class="file-field">
+        <label for="readback">闪存读回档（读回导出的 HEX）</label>
+        <input type="file" id="readback" name="readback" accept=".hex,.ihex,.txt,text/plain" required>
+        <p class="field-hint">待擦页必须覆盖完整 256 字节；缺字节会报首个缺口地址。</p>
+      </div>
+      <div class="file-field">
+        <label for="patch">参数补丁（参数修改后的 HEX）</label>
+        <input type="file" id="patch" name="patch" accept=".hex,.ihex,.txt,text/plain" required>
+        <p class="field-hint">补丁地址若在读回档中不存在，会逐地址报出。</p>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary btn-large">🔍 比对并生成配包</button>
+        <button type="reset" class="btn btn-ghost">清空选择</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel" id="samples">
+    <div class="panel-head">
+      <h2>② 内置样例（随 Docker 镜像与仓库 <code>samples/</code> 提供）</h2>
+      <p>可下载样例文件后自行上传，也可点“直接运行样例”查看本工具的判定结果。</p>
+    </div>
+    <div class="sample-grid">
+      {% for key, s in scenarios.items() %}
+      <article class="sample-card {{ 'sample-ok' if s.expect_ok else 'sample-bad' }}">
+        <h3>
+          {{ s.title }}
+          {% if s.expect_ok %}<span class="badge badge-inplace">可下载</span>{% else %}<span class="badge badge-error">应拦截</span>{% endif %}
+        </h3>
+        <p>{{ s.desc }}</p>
+        <div class="sample-files">
+          <a href="/samples/{{ s.readback }}" download>📥 {{ s.readback }}</a>
+          <a href="/samples/{{ s.patch }}" download>📥 {{ s.patch }}</a>
+        </div>
+        <a class="btn btn-secondary btn-block" href="/demo/{{ key }}">▶ 直接运行样例</a>
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="panel rules-panel">
+    <div class="panel-head">
+      <h2>判定规则与交付说明</h2>
+    </div>
+    <div class="rules-grid">
+      <div>
+        <h4>擦页判定（256 B/页）</h4>
+        <ul>
+          <li>闪存擦除后整页为 <code>FF</code>；不擦除时位只能 1→0。</li>
+          <li>改动字节出现 <code>new &amp; ~old ≠ 0</code>（有 0→1 位）→ 擦整页。</li>
+          <li>擦页须完整读回，否则报<strong>首个缺口地址</strong>，不出包。</li>
+          <li>擦页写回完整目标页：参数＝新值，其余＝读回原值。</li>
+          <li>免擦页仅写入变化字节。</li>
+        </ul>
+      </div>
+      <div>
+        <h4>错误拦截</h4>
+        <ul>
+          <li>校验和错误、地址重叠、尾部截断 / 非法记录 → 标明<strong>文件 + 行号</strong>。</li>
+          <li>补丁地址缺原值 → 报出绝对地址（附补丁行号）。</li>
+          <li>任一错误存在时，页面不提供下载，下载令牌也不会生成。</li>
+          <li>成功后内置模拟擦写回读，逐字节核对终态。</li>
+        </ul>
+      </div>
+      <div>
+        <h4>运行方式</h4>
+        <ul>
+          <li>Docker：<code>docker compose up --build</code> → http://localhost:8000</li>
+          <li>本地：<code>pip install -r requirements.txt &amp;&amp; python -m app.server</code></li>
+          <li>自动化接口：<code>POST /api/analyze</code>（multipart 字段 <code>readback</code> / <code>patch</code>）。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="container">
+    温度记录仪参数配包工具 · 离线 Flask 应用 · 样例覆盖跨 64 KiB（04 记录）、尾部截断、待擦页缺口、校验和与地址重叠
+  </div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,13 @@
+services:
+  temp-recorder-config:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: temp-recorder-config-tool:1.0
+    container_name: temp-recorder-config-tool
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    # 样例已烘焙进镜像；如需在不重建镜像的情况下替换样例，可取消下面挂载
+    # volumes:
+    #   - ./samples:/app/samples:ro
